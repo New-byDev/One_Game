@@ -1896,6 +1896,18 @@
               { id: "d3", name: "D3", dir: "in", side: "bottom", ox: 44, oy: 74, val: 0n },
             ];
           }
+        } else if (type === "TERM40x16_BUS") {
+          base.w = 360; base.h = 238;
+          base.state = {
+            lines: Array.from({ length: 16 }, () => " ".repeat(40)),
+            cursor: 0, prevWE: 0
+          };
+          base.pins = [
+            { id: "dbus", name: "D", dir: "in", side: "bottom", ox: 72, oy: 238, val: 0n, busBits: 16 },
+            { id: "rs", name: "RS", dir: "in", side: "bottom", ox: 160, oy: 238, val: 0n },
+            { id: "we", name: "WE", dir: "in", side: "bottom", ox: 230, oy: 238, val: 0n },
+            { id: "clr", name: "CLR", dir: "in", side: "bottom", ox: 300, oy: 238, val: 0n },
+          ];
         } else if (type === "LCD16x2" || type === "LCD16x2_BUS") {
           const isBus = type === "LCD16x2_BUS";
           base.w = 186; base.h = 68;
@@ -2475,6 +2487,69 @@
             } else {
               n.state.val = (gGetPin(n, "d0") !== 0n ? 1 : 0) | ((gGetPin(n, "d1") !== 0n ? 1 : 0) << 1) | ((gGetPin(n, "d2") !== 0n ? 1 : 0) << 2) | ((gGetPin(n, "d3") !== 0n ? 1 : 0) << 3);
             }
+          } else if (t === "TERM40x16_BUS") {
+            const we = gGetPin(n, "we") !== 0n ? 1 : 0;
+            if (gGetPin(n, "clr") !== 0n) {
+              n.state.lines = Array.from({ length: 16 }, () => " ".repeat(40));
+              n.state.cursor = 0;
+            }
+            if (we && !n.state.prevWE && !gGetPin(n, "clr")) {
+              const value = Number(gGetPin(n, "dbus") & 0xFFFFn);
+              const rs = gGetPin(n, "rs") !== 0n ? 1 : 0;
+              if (!Array.isArray(n.state.lines) || n.state.lines.length !== 16) {
+                n.state.lines = Array.from({ length: 16 }, () => " ".repeat(40));
+              }
+              const blankLine = () => " ".repeat(40);
+              const scrollIfNeeded = () => {
+                if (n.state.cursor >= 640) {
+                  n.state.lines.shift();
+                  n.state.lines.push(blankLine());
+                  n.state.cursor = 600;
+                }
+              };
+              if (rs === 1) {
+                const ch = value & 0xFF;
+                if (ch >= 32 && ch <= 126) {
+                  scrollIfNeeded();
+                  const pos = Math.max(0, Math.min(639, n.state.cursor | 0));
+                  const row = Math.floor(pos / 40), col = pos % 40;
+                  const chars = (n.state.lines[row] || blankLine()).padEnd(40, " ").slice(0, 40).split("");
+                  chars[col] = String.fromCharCode(ch);
+                  n.state.lines[row] = chars.join("");
+                  n.state.cursor = pos + 1;
+                  if (n.state.cursor % 40 === 0 && n.state.cursor < 640) {
+                    // Automatic line wrap: next character begins on the next row.
+                  }
+                  scrollIfNeeded();
+                }
+              } else {
+                if (value === 0x0001) {
+                  n.state.lines = Array.from({ length: 16 }, () => blankLine());
+                  n.state.cursor = 0;
+                } else if (value === 0x0002) {
+                  n.state.cursor = 0;
+                } else if ((value & 0xFC00) === 0x1000) {
+                  n.state.cursor = Math.min(639, value & 0x03FF);
+                } else if (value === 0x2000) {
+                  if (n.state.cursor > 0) {
+                    n.state.cursor--;
+                    const row = Math.floor(n.state.cursor / 40), col = n.state.cursor % 40;
+                    const chars = (n.state.lines[row] || blankLine()).padEnd(40, " ").slice(0, 40).split("");
+                    chars[col] = " ";
+                    n.state.lines[row] = chars.join("");
+                  }
+                } else if (value === 0x2001) {
+                  const nextRow = Math.floor(n.state.cursor / 40) + 1;
+                  n.state.cursor = nextRow * 40;
+                  scrollIfNeeded();
+                } else if (value === 0x2002) {
+                  n.state.lines.shift();
+                  n.state.lines.push(blankLine());
+                  n.state.cursor = Math.max(0, n.state.cursor - 40);
+                }
+              }
+            }
+            n.state.prevWE = we;
           } else if (t === "LCD16x2" || t === "LCD16x2_BUS") {
             const e = gGetPin(n, "e") !== 0n ? 1 : 0;
             if (e && !n.state.prevE) {
@@ -4070,6 +4145,49 @@
           ctx.fillStyle = "#ffffff";
           ctx.font = "700 11px ui-monospace, monospace";
           ctx.fillText(on ? "1" : "0", bx + bw / 2, by + bh / 2);
+        } else if (t === "TERM40x16_BUS") {
+          ctx.fillStyle = "#080b09";
+          ctx.fillRect(bx + 7, by + 7, bw - 14, bh - 15);
+          ctx.strokeStyle = "#2f855a";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(bx + 7, by + 7, bw - 14, bh - 15);
+
+          ctx.fillStyle = "#123522";
+          ctx.fillRect(bx + 10, by + 10, bw - 20, 15);
+          ctx.fillStyle = "#86efac";
+          ctx.font = "700 9px ui-monospace, monospace";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "middle";
+          ctx.fillText("GCPU-16  TERMINAL  |  40x16  |  16-BIT DATA", bx + 16, by + 17.5);
+
+          const lines = Array.isArray(n.state.lines) ? n.state.lines : [];
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(bx + 12, by + 29, bw - 24, bh - 42);
+          ctx.clip();
+          ctx.fillStyle = "#b7f7c5";
+          ctx.font = "12px ui-monospace, Consolas, monospace";
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          const lineH = 12.0;
+          const startX = bx + 15;
+          const startY = by + 32;
+          for (let row = 0; row < 16; row++) {
+            const line = (lines[row] || "").padEnd(40, " ").slice(0, 40);
+            ctx.fillText(line, startX, startY + row * lineH);
+          }
+          const cursor = Math.max(0, Math.min(639, Number(n.state.cursor) || 0));
+          if (Math.floor(Date.now() / 500) % 2 === 0) {
+            const col = cursor % 40;
+            const row = Math.floor(cursor / 40);
+            const cellW = 7.22;
+            const underlineY = startY + row * lineH + 10.3;
+            ctx.fillStyle = "#7CFF9B";
+            ctx.fillRect(startX + col * cellW, underlineY, 6.7, 1.5);
+          }
+          ctx.restore();
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
         } else if (t === "LCD16x2" || t === "LCD16x2_BUS") {
           ctx.fillStyle = "#7cb342";
           ctx.fillRect(bx + 6, by + 6, bw - 12, bh - 18);
@@ -5207,6 +5325,7 @@
             { type: "SEG7_BUS", name: "7 segment (bus)" },
             { type: "SEG7_BCD_BUS", name: "7 segment BCD (bus)" },
             { type: "LCD16x2_BUS", name: "LCD 16x2 (bus)" },
+            { type: "TERM40x16_BUS", name: "Terminal 40x16 (16-bit bus)" },
             { type: "SEG7", name: "7 segment" },
             { type: "SEG7_BCD", name: "7 segment BCD" },
             { type: "LCD16x2", name: "LCD 16x2" },
@@ -7723,3 +7842,4 @@
   </script>
 </body>
 </html>
+                                                                              

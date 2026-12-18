@@ -832,6 +832,23 @@
     .osc-chip.on { background: #14532d; border-color: #2ecc71; color: #fff; }
     .osc-hint { padding: 18px; color: #8b9199; font-size: 14px; text-align: center; }
     #fpsBadge { position: fixed; top: calc(56px + env(safe-area-inset-top, 0px)); left: calc(14px + env(safe-area-inset-left, 0px)); z-index: 5; font: 600 10px/1 ui-monospace, Consolas, monospace; color: #8e949e; opacity: 0.7; pointer-events: none; letter-spacing: 0.02em; }
+    .osc-tools { display: flex; gap: 8px; margin-bottom: 10px; }
+    .osc-pickbtn { flex: 1; padding: 11px 12px; border-radius: 12px; border: 1px solid #3b9cff; background: rgba(59,156,255,0.16); color: #cfe6ff; font: 700 14px system-ui, sans-serif; cursor: pointer; }
+    .osc-pickbtn:active { background: rgba(59,156,255,0.32); }
+    .osc-pickclr { padding: 11px 14px; border-radius: 12px; border: 1px solid #555; background: #22262c; color: #d4d7dc; font: 600 13px system-ui, sans-serif; cursor: pointer; }
+    .scope-pickbar { position: fixed; left: 10px; right: 10px; top: calc(10px + env(safe-area-inset-top, 0px)); z-index: 130; display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 14px; background: rgba(20, 24, 30, 0.96); border: 1px solid #3b9cff; box-shadow: 0 6px 20px rgba(0,0,0,.5); color: #e8eaed; font: 600 13px system-ui, sans-serif; animation: elDropIn 0.22s ease; }
+    .scope-pickbar span { flex: 1; line-height: 1.25; }
+    .scope-pickbar b { color: #7dd3fc; }
+    .scope-pickbar button { min-width: 38px; height: 36px; border-radius: 10px; border: 1px solid #4a5058; background: #2a2f36; color: #fff; font: 700 16px system-ui, sans-serif; cursor: pointer; padding: 0 10px; }
+    .scope-pickbar button[data-p="done"] { background: #2563eb; border-color: #3b82f6; font-size: 14px; }
+    /* Редактор памяти: таблица шире экрана должна прокручиваться по горизонтали (flex-shrink сжимал её до ширины экрана) */
+    .me-inner { flex: 0 0 auto; }
+    .me-list { overflow-x: hidden; }
+    .me-head, .me-row { background: #1f1f1f; }
+    .me-row.sel { background: #1d2a44; }
+    .me-head .me-c-addr, .me-row .me-c-addr { position: sticky; left: 0; z-index: 2; background: inherit; box-shadow: 6px 0 6px -6px rgba(0,0,0,.6); }
+    /* Заголовок таблицы памяти: тот же шрифт и размер, что у строк, иначе столбцы в ch не совпадают (ADDR/HEX/DEC «съезжали») */
+    .me-head { font-family: ui-monospace, Menlo, Consolas, monospace !important; font-size: var(--fs, 20px) !important; font-weight: 600; color: #aeb4bf; }
   </style>
 </head>
 <body>
@@ -1184,7 +1201,9 @@
       let wireDragActive = false;
       let activeOverlayClose = null;
       const SCOPE_MAX = 600;
-      const scope = { open: false, tab: "out", paused: false, zoom: 96, chosen: new Set(), data: new Map(), born: new Map(), lastT: 0 };
+      const scope = { open: false, tab: "out", paused: false, zoom: 96, chosen: new Set(), data: new Map(), born: new Map(), lastT: 0, pick: false, scrollY: 0, _max: 0, _iv: 0, _ft: 0, onPickChange: null };
+      const SCOPE_COLORS = ["#2ecc71", "#3b9cff", "#f5a623", "#e84393", "#a78bfa", "#22d3ee", "#f87171", "#facc15"];
+      const hexA = (h, a) => { const n = parseInt(h.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
       let wireMode = "tap"; // "tap" | "drag" | "both"
       try { const wm = localStorage.getItem("els_wire_mode"); if (wm === "tap" || wm === "drag" || wm === "both") wireMode = wm; } catch {}
       let hoverTargetPin = null;
@@ -1193,6 +1212,7 @@
       let draggingWaypoint = null;
       let marqueeBox = null;
       let didDragNode = false;
+      let pendingDeselectId = null;   // мультивыбор: снять выделение с нажатого элемента только если это был тап, а не перетаскивание
       let panning = false;
       let inertia = null;
       let panVel = { x: 0, y: 0 };
@@ -2063,9 +2083,10 @@
         return p ? toBigIntVal(p.val) : 0n;
       }
 
+      let outWrites = 0;   // сколько раз за всё время реально менялось значение выходного пина (нужно, чтобы понять «в IC ничего не менялось»)
       function gSetPin(n, pid, v) {
         const p = n.pins.find((x) => x.id === pid);
-        if (p) p.val = toBigIntVal(v);
+        if (p) { const nv = toBigIntVal(v); if (p.val !== nv) { p.val = nv; outWrites++; } }
       }
 
       // Cross-Width Bus Signal Propagation:
@@ -3026,7 +3047,9 @@
           const subWires = ic.wires.map((sw) => ({ ...sw }));
           const subPinMap = new Map();
           const subAdj = new Map();
+          const byId = new Map();
           for (const sn of subNodes) {
+            byId.set(sn.id, sn);
             for (const sp of sn.pins) {
               const k = sn.id + ":" + sp.id;
               subPinMap.set(k, sp);
@@ -3046,18 +3069,43 @@
             subPinMap,
             subAdj,
             subComps: buildAdHocNetComponents(subNodes, subPinMap, subAdj),
+            // ускорение: ссылки на узлы/пины ввода-вывода считаем один раз, а не ищем на каждом проходе
+            inNodes: ic.inputs.map((inp) => byId.get(inp.nodeId) || null),
+            outNodes: ic.outputs.map((outp) => byId.get(outp.nodeId) || null),
+            inPins: ic.inputs.map((_, i) => n.pins.find((p) => p.id === "in_" + i) || null),
+            outPins: ic.outputs.map((_, i) => n.pins.find((p) => p.id === "out_" + i) || null),
+            // есть ли внутри тактируемые элементы (или вложенные IC) — иначе в тактовой фазе IC пропускается целиком
+            hasClocked: subNodes.some((x) => !!clockedPin(x) || x.type.startsWith("CUSTOM:")),
+            quiet: false,
           };
         }
-        const { subNodes, subPinMap, subAdj, subComps } = n.state.subState;
-        ic.inputs.forEach((inp, idx) => {
-          const sn = subNodes.find((x) => x.id === inp.nodeId);
-          if (sn && sn.state.bits) sn.state.bits[0] = gGetPin(n, "in_" + idx) !== 0n ? 1 : 0;
-        });
-        evaluateCircuitGraph(subNodes, subPinMap, subAdj, depth, subComps);
-        ic.outputs.forEach((outp, idx) => {
-          const sn = subNodes.find((x) => x.id === outp.nodeId);
-          if (sn && sn.state.bits) gSetPin(n, "out_" + idx, sn.state.bits[0] ? 1n : 0n);
-        });
+        const sub = n.state.subState;
+        let inChanged = false;
+        for (let i = 0; i < sub.inNodes.length; i++) {
+          const sn = sub.inNodes[i], pp = sub.inPins[i];
+          if (sn && sn.state.bits && pp) {
+            const v = toBigIntVal(pp.val) !== 0n ? 1 : 0;
+            if (sn.state.bits[0] !== v) { sn.state.bits[0] = v; inChanged = true; }
+          }
+        }
+        if (clockPhase) {
+          if (!sub.hasClocked) return;
+        } else if (!inChanged && sub.quiet) {
+          return;   // входы не менялись, и прошлый проход внутри ничего не изменил — считать нечего
+        }
+        const nc0 = netChangeCount, ow0 = outWrites;
+        let edgeHad = false;
+        if (clockPhase) { const es = edgeSeen; edgeSeen = false; evaluateCircuitGraph(sub.subNodes, sub.subPinMap, sub.subAdj, depth, sub.subComps); edgeHad = edgeSeen; edgeSeen = es || edgeSeen; }
+        else evaluateCircuitGraph(sub.subNodes, sub.subPinMap, sub.subAdj, depth, sub.subComps);
+        if (clockPhase) { if (edgeHad) sub.quiet = false; }
+        else sub.quiet = netChangeCount === nc0 && outWrites === ow0;
+        for (let i = 0; i < sub.outNodes.length; i++) {
+          const sn = sub.outNodes[i], op = sub.outPins[i];
+          if (sn && sn.state.bits && op) {
+            const nv = sn.state.bits[0] ? 1n : 0n;
+            if (op.val !== nv) { op.val = nv; outWrites++; if (!clockPhase) sub.quiet = false; }
+          }
+        }
       }
 
       // После загрузки проекта выходы триггеров ещё не дошли до входов других триггеров (nq=1, а вход =0):
@@ -4494,6 +4542,31 @@
           ctx.stroke();
         }
 
+        if ((scope.open || scope.pick) && scope.chosen.size) {
+          let ci = 0;
+          for (const key of scope.chosen) {
+            const [nid, pid] = key.split("|");
+            const n = nodeMap.get(nid);
+            const col = SCOPE_COLORS[ci % SCOPE_COLORS.length];
+            ci++;
+            if (!n) continue;
+            const p = n.pins.find((q) => q.id === pid);
+            if (!p) continue;
+            const wp = getPinWorldPos(n, p);
+            const r = Math.max(7, 11 / view.zoom);
+            ctx.lineWidth = 2.4 / view.zoom;
+            ctx.strokeStyle = col;
+            ctx.beginPath(); ctx.arc(wp.x, wp.y, r, 0, Math.PI * 2); ctx.stroke();
+            ctx.fillStyle = col; ctx.globalAlpha = 0.22;
+            ctx.beginPath(); ctx.arc(wp.x, wp.y, r, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha = 1;
+            const fs = Math.max(9, 12 / view.zoom);
+            ctx.font = `800 ${fs}px ui-monospace, Menlo, monospace`;
+            ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+            ctx.lineWidth = 3 / view.zoom; ctx.strokeStyle = "#0b0d10"; ctx.strokeText(String(ci), wp.x, wp.y - r - 1 / view.zoom);
+            ctx.fillStyle = col; ctx.fillText(String(ci), wp.x, wp.y - r - 1 / view.zoom);
+          }
+        }
+
         ctx.restore();
       }
 
@@ -4687,6 +4760,73 @@
       }
 
       // Pointer & Touch Events
+      // ===== Осциллограф: выбор пинов касанием по схеме =====
+      const pickPtrs = new Map();
+      let pickG = null, pickPinch = null;
+      function pickPinAt(wx, wy) {
+        const tol = 20 / view.zoom;
+        let best = null, bd = tol;
+        for (const n of nodes) {
+          if (n.type === "LABEL") continue;
+          for (const p of n.pins) {
+            const wp = getPinWorldPos(n, p);
+            const tp = getPinStubTip(wp);
+            const d = Math.min(Math.hypot(wx - wp.x, wy - wp.y), Math.hypot(wx - tp.x, wy - tp.y));
+            if (d < bd) { bd = d; best = { n, p }; }
+          }
+        }
+        return best;
+      }
+      canvas.addEventListener("pointerdown", (e) => {
+        if (!scope.pick) return;
+        if (e.pointerType === "mouse" && e.button !== 0) return;
+        e.stopImmediatePropagation(); e.preventDefault();
+        try { canvas.setPointerCapture(e.pointerId); } catch {}
+        pickPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pickPtrs.size === 1) pickG = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+        else { if (pickG) pickG.moved = true; const a = Array.from(pickPtrs.values()); pickPinch = { d: Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y), mx: (a[0].x + a[1].x) / 2, my: (a[0].y + a[1].y) / 2 }; }
+      });
+      canvas.addEventListener("pointermove", (e) => {
+        if (!scope.pick || !pickPtrs.has(e.pointerId)) return;
+        e.stopImmediatePropagation();
+        const prev = pickPtrs.get(e.pointerId);
+        pickPtrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (pickPtrs.size >= 2 && pickPinch) {
+          const a = Array.from(pickPtrs.values());
+          const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y), mx = (a[0].x + a[1].x) / 2, my = (a[0].y + a[1].y) / 2;
+          const nz = Math.max(0.25, Math.min(3.5, view.zoom * (d / Math.max(1, pickPinch.d))));
+          const wp = screenToWorld(pickPinch.mx, pickPinch.my);
+          view.zoom = nz; view.x = mx - wp.x * nz; view.y = my - wp.y * nz;
+          pickPinch = { d, mx, my };
+          render();
+        } else if (pickG && e.pointerId === pickG.id) {
+          if (!pickG.moved && Math.hypot(e.clientX - pickG.x, e.clientY - pickG.y) > 8) pickG.moved = true;
+          if (pickG.moved) { view.x += e.clientX - prev.x; view.y += e.clientY - prev.y; render(); }
+        }
+      });
+      const pickEnd = (e, cancelled) => {
+        if (!scope.pick || !pickPtrs.has(e.pointerId)) return;
+        e.stopImmediatePropagation();
+        const wasTap = !cancelled && pickG && pickG.id === e.pointerId && !pickG.moved && pickPtrs.size === 1;
+        pickPtrs.delete(e.pointerId);
+        try { canvas.releasePointerCapture(e.pointerId); } catch {}
+        if (pickPtrs.size < 2) pickPinch = null;
+        if (pickPtrs.size === 0) pickG = null;
+        if (wasTap) {
+          const wv = screenToWorld(e.clientX, e.clientY);
+          const hit = pickPinAt(wv.x, wv.y);
+          if (!hit) { showToast("Нажмите точно на пин элемента"); return; }
+          const key = hit.n.id + "|" + hit.p.id;
+          const base = (hit.n.label && String(hit.n.label).trim()) || hit.n.type;
+          if (scope.chosen.has(key)) { scope.chosen.delete(key); showToast("− " + base + "." + hit.p.name); }
+          else { scope.chosen.add(key); showToast("+ " + base + "." + hit.p.name); }
+          if (scope.onPickChange) scope.onPickChange();
+          render();
+        }
+      };
+      canvas.addEventListener("pointerup", (e) => pickEnd(e, false));
+      canvas.addEventListener("pointercancel", (e) => pickEnd(e, true));
+
       // ===== Управление мышью (Windows / ПК): средняя и правая кнопка — перемещение поля =====
       let mousePan = null;
       canvas.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -4704,7 +4844,7 @@
         activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
         if (activePointers.size === 2) {
-          draggingGroup = false; draggingWaypoint = null; wireDragActive = false;
+          draggingGroup = false; draggingWaypoint = null; wireDragActive = false; pendingDeselectId = null;
           marqueeBox = null; panning = false; pendingFromPin = null; hoverTargetPin = null; hoverForbidden = false;
           syncBars();
           const pts = Array.from(activePointers.values());
@@ -4804,8 +4944,10 @@
 
           // В режиме редактирования (без ▶ Старт) кнопки, ключи и клавиатура не нажимаются
 
+          pendingDeselectId = null;
           if (multiSelectMode) {
-            if (selectedIds.has(hitN.id)) selectedIds.delete(hitN.id);
+            // уже выделенный элемент не «выпадает» из группы при нажатии: иначе группу нельзя взять за него и перенести
+            if (selectedIds.has(hitN.id)) pendingDeselectId = hitN.id;
             else selectedIds.add(hitN.id);
           } else if (!selectedIds.has(hitN.id)) {
             selectedIds.clear();
@@ -4978,6 +5120,18 @@
           return;
         }
 
+        if (pendingDeselectId) {
+          const pid = pendingDeselectId;
+          pendingDeselectId = null;
+          if (draggingGroup && !didDragNode) {
+            selectedIds.delete(pid);   // это был тап по выделенному элементу в режиме мультивыбора
+            draggingGroup = false; didDragNode = false; panning = false;
+            syncBars();
+            render();
+            return;
+          }
+        }
+
         if (wireDragActive && pendingFromPin) {
           const dropPin = wireMode === "tap" ? null : hitTestPin(w.x, w.y, pendingFromPin);
           if (wireMode === "drag" && !dropPin) pendingFromPin = null;
@@ -5009,6 +5163,14 @@
           return;
         }
 
+        if (marqueeBox && Math.hypot((marqueeBox.x2 - marqueeBox.x1) * view.zoom, (marqueeBox.y2 - marqueeBox.y1) * view.zoom) < 8) {
+          // тап по пустой сетке в режиме мультивыбора — снять выделение
+          marqueeBox = null;
+          clearSelections();
+          syncBars();
+          render();
+          return;
+        }
         if (marqueeBox) {
           const rx1 = Math.min(marqueeBox.x1, marqueeBox.x2);
           const ry1 = Math.min(marqueeBox.y1, marqueeBox.y2);
@@ -5575,6 +5737,11 @@
         document.getElementById("addBtnIcon").innerHTML = '<path d="M12 5v14M5 12h14"/>';
       }
 
+      // Тап по сетке (прозрачной подложке) закрывает меню выбора деталей
+      drawerOverlay.addEventListener("pointerdown", (e) => {
+        if (e.target === drawerOverlay && drawerOverlay.classList.contains("open")) { e.preventDefault(); closeDrawer(); }
+      });
+
       searchInput.addEventListener("input", () => buildDrawer(searchInput.value));
 
       // Toolbar Buttons & Modals
@@ -5846,6 +6013,7 @@
           const ci = scpuInfo(type);
           return { text: "Scratch CPU " + ci.bits + " бит, программируется блоками. Выберите его и нажмите «Свойства». Скрипт выполняется по фронту C. " + (ci.bus ? "Шины: IN — вход, OUT — выход, ADDR/MEM D/MEM W/WE/RD — внешняя память (читает и пишет за 2 такта), GOP/GDAT/GWR — порт GPU. Шина адреса 16 бит, можно подключать к памяти любой ширины." : "Входы IN0…IN" + (ci.bits - 1) + ", выходы OUT0…OUT" + (ci.bits - 1) + ", тактовый вход C.") };
         }
+        if (type === "TERM40x16_BUS") return { text: "Текстовый терминал 40×16. D — 16-битная шина данных, WE — запись (по фронту 0→1), RS=1 — символ ASCII 32–126 (младший байт), RS=0 — команда: 0001 очистить, 0002 курсор в начало, 1xxx курсор в позицию xxx, 2000 забой, 2001 новая строка, 2002 прокрутка. CLR (уровень 1) очищает экран." };
         if (gpuInfo(type)) { const gi = gpuInfo(type); return { text: "GPU " + gi.size + "×" + gi.size + ", 16 цветов. Команды по фронту WR: OP (4 бита) и данные " + gi.bits + " бит. Подробности — в «Свойствах»." }; }
         if ((m = type.match(/^SPLIT(\d+)$/))) return { text: `Разделитель: шина на ${m[1]} бит → ${m[1]} отдельных однобитных выходов (0 — младший бит).` };
         if ((m = type.match(/^COMB(\d+)$/))) return { text: `Объединитель: ${m[1]} однобитных входов → одна шина ${m[1]} бит (0 — младший бит).` };
@@ -6914,10 +7082,19 @@
           vals[active] = v;
           dirty = true;
           paintRow(active);
+          const keepKb = document.activeElement === field || enterHadFocus;
+          enterHadFocus = false;
           if (active < N - 1) selectRow(active + 1, true); else { selectRow(active, true); }
-          field.blur();
+          // клавиатура остаётся открытой: следующее слово можно сразу вводить (текст выделен и заменяется набором)
+          if (keepKb) { field.focus({ preventScroll: true }); try { field.select(); } catch {} }
         };
-        ov.querySelector(".me-enter").onclick = commit;
+        let enterHadFocus = false;
+        const enterBtn = ov.querySelector(".me-enter");
+        enterBtn.addEventListener("pointerdown", () => { enterHadFocus = document.activeElement === field; });
+        enterBtn.addEventListener("mousedown", (e) => e.preventDefault());   // кнопка не забирает фокус у поля
+        enterBtn.addEventListener("touchstart", () => { enterHadFocus = document.activeElement === field; }, { passive: true });
+        field.setAttribute("enterkeyhint", "next");
+        enterBtn.onclick = commit;
         field.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } });
         ov.querySelectorAll(".me-seg button").forEach((b) => {
           b.onclick = () => {
@@ -7137,6 +7314,7 @@
         let cursor = null;
         let raf = 0;
         let alive = true;
+        let pickBar = null;
 
         const buildPicker = (filter) => {
           picker.innerHTML = "";
@@ -7145,6 +7323,12 @@
           search.placeholder = "Поиск элемента…";
           search.value = filter || "";
           search.oninput = () => { const pos = search.selectionStart; buildPicker(search.value); const s2 = picker.querySelector("input"); s2.focus(); try { s2.setSelectionRange(pos, pos); } catch {} };
+          const tools = document.createElement("div");
+          tools.className = "osc-tools";
+          tools.innerHTML = '<button type="button" class="osc-pickbtn">📍 Выбрать пины на схеме</button><button type="button" class="osc-pickclr">Сбросить</button>';
+          tools.querySelector(".osc-pickbtn").onclick = () => enterPick();
+          tools.querySelector(".osc-pickclr").onclick = () => { scope.chosen.clear(); scope.scrollY = 0; buildPicker(search.value); render(); };
+          picker.appendChild(tools);
           picker.appendChild(search);
           const f = (filter || "").trim().toLowerCase();
           let shown = 0;
@@ -7167,6 +7351,7 @@
               chip.onclick = () => {
                 if (scope.chosen.has(key)) scope.chosen.delete(key); else scope.chosen.add(key);
                 chip.classList.toggle("on", scope.chosen.has(key));
+                render();
               };
               box.appendChild(chip);
             }
@@ -7210,6 +7395,16 @@
           const sigs = sigList();
           const labelW = Math.min(104, W * 0.3);
           const rowH = 46;
+          const contentH = sigs.length * rowH + 16;
+          const maxScroll = Math.max(0, contentH - H);
+          scope._max = maxScroll;
+          const tN = performance.now();
+          const dtS = Math.min(0.05, (tN - (scope._ft || tN)) / 1000);
+          scope._ft = tN;
+          if (Math.abs(scope._iv) > 8) { scope.scrollY += scope._iv * dtS; scope._iv *= Math.pow(0.006, dtS); } else scope._iv = 0;
+          scope.scrollY = Math.max(0, Math.min(maxScroll, scope.scrollY || 0));
+          if (scope.scrollY === 0 || scope.scrollY === maxScroll) scope._iv = 0;
+          const sc = scope.scrollY;
           const plotW = W - labelW - 6;
           const view = scope.zoom;
           const step = plotW / view;
@@ -7230,20 +7425,23 @@
             cx.fillText(scope.tab === "out" ? "На схеме нет элементов OUT / Bus Output" : "Выбери пины или шины ниже", W / 2, Math.min(H / 2, 80));
           }
           sigs.forEach((s, idx) => {
-            const y0 = 8 + idx * rowH;
-            if (y0 > H) return;
+            const y0 = 8 + idx * rowH - sc;
+            if (y0 > H || y0 + rowH < 0) return;
+            const col = SCOPE_COLORS[idx % SCOPE_COLORS.length];
+            const colA = hexA(col, 0.14);
             const arr = scope.data.get(s.key) || [];
             const len = arr.length;
             const appear = Math.min(1, (now - (scope.born.get(s.key) || (scope.born.set(s.key, now), now))) / 300);
             cx.globalAlpha = appear;
             // label
+            cx.fillStyle = col; cx.fillRect(0, y0 + 3, 3, rowH - 12);
             cx.fillStyle = "#c9ced6";
             cx.font = "600 12px ui-monospace, Menlo, monospace";
             cx.textAlign = "left"; cx.textBaseline = "top";
             const nm = s.name.length > 13 ? s.name.slice(0, 12) + "…" : s.name;
             cx.fillText(nm + (s.bits > 1 ? ` [${s.bits}]` : ""), 8, y0 + 4);
             const showIdx = cursor !== null ? Math.max(0, Math.min(len - 1, len - 1 - Math.round((labelW + plotW - cursor) / step))) : len - 1;
-            cx.fillStyle = "#2ecc71";
+            cx.fillStyle = col;
             cx.font = "12px ui-monospace, Menlo, monospace";
             if (len) cx.fillText((s.bits > 1 ? "0x" : "") + fmtV(arr[showIdx], s.bits), 8, y0 + 22);
             // wave
@@ -7253,7 +7451,7 @@
             const xAt = (i) => labelW + plotW - (len - 1 - i) * step + off;
             const first = Math.max(0, len - 1 - view - 2);
             if (s.bits === 1) {
-              cx.strokeStyle = "#2ecc71"; cx.lineWidth = 2; cx.lineJoin = "round";
+              cx.strokeStyle = col; cx.lineWidth = 2; cx.lineJoin = "round";
               cx.beginPath();
               for (let i = first; i < len; i++) {
                 const x = xAt(i), y = arr[i] !== 0n ? hi : lo;
@@ -7269,8 +7467,8 @@
                 const sl = 3;
                 cx.beginPath();
                 cx.moveTo(xa + sl, hi); cx.lineTo(xb - sl, hi); cx.lineTo(xb, (hi + lo) / 2); cx.lineTo(xb - sl, lo); cx.lineTo(xa + sl, lo); cx.lineTo(xa, (hi + lo) / 2); cx.closePath();
-                cx.fillStyle = "rgba(46,204,113,0.13)"; cx.fill();
-                cx.strokeStyle = "#2ecc71"; cx.lineWidth = 1.6; cx.stroke();
+                cx.fillStyle = colA; cx.fill();
+                cx.strokeStyle = col; cx.lineWidth = 1.6; cx.stroke();
                 if (xb - xa > 34) {
                   cx.fillStyle = "#e8eaed"; cx.font = "11px ui-monospace, Menlo, monospace"; cx.textAlign = "center"; cx.textBaseline = "middle";
                   cx.fillText(arr[a].toString(16).toUpperCase(), (xa + xb) / 2, (hi + lo) / 2);
@@ -7287,6 +7485,13 @@
             cx.strokeStyle = "rgba(255,255,255,0.07)";
             cx.beginPath(); cx.moveTo(0, y0 + rowH - 4); cx.lineTo(W, y0 + rowH - 4); cx.stroke();
           });
+          if (maxScroll > 0) {
+            if (sc < maxScroll - 1) { const g = cx.createLinearGradient(0, H - 30, 0, H); g.addColorStop(0, "rgba(17,20,24,0)"); g.addColorStop(1, "rgba(17,20,24,0.92)"); cx.fillStyle = g; cx.fillRect(0, H - 30, W, 30); }
+            if (sc > 1) { const g2 = cx.createLinearGradient(0, 0, 0, 22); g2.addColorStop(0, "rgba(17,20,24,0.9)"); g2.addColorStop(1, "rgba(17,20,24,0)"); cx.fillStyle = g2; cx.fillRect(0, 0, W, 22); }
+            const th = Math.max(30, (H * H) / contentH), ty = (sc / maxScroll) * (H - th);
+            cx.fillStyle = "rgba(255,255,255,0.32)";
+            cx.beginPath(); cx.roundRect ? cx.roundRect(W - 5, ty, 3, th, 2) : cx.rect(W - 5, ty, 3, th); cx.fill();
+          }
           if (cursor !== null) {
             cx.strokeStyle = "rgba(251,191,36,0.8)"; cx.setLineDash([4, 4]); cx.lineWidth = 1;
             cx.beginPath(); cx.moveTo(cursor, 0); cx.lineTo(cursor, H); cx.stroke(); cx.setLineDash([]);
@@ -7294,11 +7499,79 @@
           raf = requestAnimationFrame(draw);
         };
 
-        const cursorFrom = (e) => { const r = cv.getBoundingClientRect(); cursor = e.clientX - r.left; if (cursor < Math.min(104, r.width * 0.3)) cursor = null; };
-        cv.addEventListener("pointerdown", (e) => { if (cursor !== null && Math.abs((e.clientX - cv.getBoundingClientRect().left) - cursor) < 18) { cursor = null; } else cursorFrom(e); });
-        cv.addEventListener("pointermove", (e) => { if (e.buttons && cursor !== null) cursorFrom(e); });
+        const labelMin = () => Math.min(104, cv.getBoundingClientRect().width * 0.3);
+        const cursorFrom = (e) => { const r = cv.getBoundingClientRect(); cursor = e.clientX - r.left; if (cursor < labelMin()) cursor = null; };
+        // жесты: вертикальное перетаскивание — прокрутка каналов, горизонтальное/касание — курсор значений
+        let gest = null;
+        cv.addEventListener("pointerdown", (e) => {
+          const r = cv.getBoundingClientRect();
+          scope._iv = 0;
+          gest = { id: e.pointerId, x: e.clientX, y: e.clientY, sy0: scope.scrollY || 0, mode: null, lastY: e.clientY, lastT: performance.now(), vy: 0, inLabel: e.clientX - r.left < labelMin() };
+          try { cv.setPointerCapture(e.pointerId); } catch {}
+        });
+        cv.addEventListener("pointermove", (e) => {
+          if (!gest || e.pointerId !== gest.id) return;
+          const dx = e.clientX - gest.x, dy = e.clientY - gest.y;
+          if (gest.mode === null && Math.max(Math.abs(dx), Math.abs(dy)) > 8) {
+            gest.mode = scope._max > 0 && (gest.inLabel || Math.abs(dy) > Math.abs(dx) * 0.8) ? "scroll" : "cursor";
+          }
+          if (gest.mode === "scroll") {
+            scope.scrollY = Math.max(0, Math.min(scope._max, gest.sy0 - dy));
+            const t = performance.now(), dt = Math.max(1, t - gest.lastT);
+            gest.vy = gest.vy * 0.6 + ((gest.lastY - e.clientY) / dt) * 1000 * 0.4;
+            gest.lastY = e.clientY; gest.lastT = t;
+          } else if (gest.mode === "cursor") cursorFrom(e);
+        });
+        const gestEnd = (e) => {
+          if (!gest || e.pointerId !== gest.id) return;
+          if (gest.mode === null) {
+            const x = e.clientX - cv.getBoundingClientRect().left;
+            if (cursor !== null && Math.abs(x - cursor) < 18) cursor = null; else cursorFrom(e);
+          } else if (gest.mode === "scroll" && performance.now() - gest.lastT < 90) scope._iv = Math.max(-2500, Math.min(2500, gest.vy));
+          gest = null;
+        };
+        cv.addEventListener("pointerup", gestEnd);
+        cv.addEventListener("pointercancel", () => { gest = null; });
+        cv.addEventListener("wheel", (e) => {
+          if (scope._max <= 0) return;
+          e.preventDefault();
+          scope._iv = 0;
+          scope.scrollY = Math.max(0, Math.min(scope._max, (scope.scrollY || 0) + e.deltaY * (e.deltaMode === 1 ? 24 : 1)));
+        }, { passive: false });
+
+        // выбор пинов прямо на схеме: осциллограф «уезжает», пины выбираются касанием
+        const exitPick = () => {
+          scope.pick = false;
+          scope.onPickChange = null;
+          if (pickBar) { pickBar.remove(); pickBar = null; }
+          ov.style.pointerEvents = "";
+          ov.classList.add("open");
+          activeOverlayClose = closeOv;
+          setTab("sel");
+          render();
+        };
+        const enterPick = () => {
+          if (scope.pick) return;
+          scope.pick = true;
+          ov.style.pointerEvents = "none";
+          ov.classList.remove("open");
+          pickBar = document.createElement("div");
+          pickBar.className = "scope-pickbar";
+          pickBar.innerHTML = '<span>📍 Нажимайте на пины схемы. Выбрано: <b>' + scope.chosen.size + '</b></span><button type="button" data-p="zo">−</button><button type="button" data-p="zi">+</button><button type="button" data-p="done">Готово</button>';
+          document.body.appendChild(pickBar);
+          pickBar.addEventListener("click", (e) => {
+            const b = e.target.closest("[data-p]");
+            if (!b) return;
+            if (b.dataset.p === "done") exitPick(); else zoomAtCenter(b.dataset.p === "zi" ? 1.25 : 1 / 1.25);
+          });
+          scope.onPickChange = () => { if (pickBar) pickBar.querySelector("b").textContent = scope.chosen.size; };
+          activeOverlayClose = exitPick;
+          render();
+        };
 
         const closeOv = () => {
+          scope.pick = false; scope.onPickChange = null;
+          if (pickBar) { pickBar.remove(); pickBar = null; }
           alive = false;
           cancelAnimationFrame(raf);
           scope.open = false;
@@ -7353,7 +7626,10 @@
         const m = t.match(/^ELS1(Z?):([\s\S]+)$/);
         if (!m) throw new Error("Это не сохранение симулятора");
         let bytes = b64ToBytes(m[2]);
-        if (m[1] === "Z") bytes = await streamBytes("gunzip", bytes);
+        if (m[1] === "Z") {
+          if (typeof DecompressionStream === "undefined") throw new Error("Код сжат, а этот браузер не умеет его распаковывать (старый iOS или WebView). Передайте сохранение файлом");
+          bytes = await streamBytes("gunzip", bytes);
+        }
         return JSON.parse(new TextDecoder().decode(bytes));
       }
       function buildSaveBundle(proj, platform) {
@@ -7842,4 +8118,3 @@
   </script>
 </body>
 </html>
-                                                                              
